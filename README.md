@@ -28,12 +28,25 @@ Working folders: `Documents\Replay360\clips`, `backups`, `undo`.
 
 ## Use
 
-1. Power the Instant Replay **off**, take the SD card out and put it in a USB card reader
-   (the ZuluSCSI's own USB mode reads at about 1 MB/s, too slow for a 3.2 GB image).
-2. Start Replay360. It finds `HD1_512.hda` on the card (or use **Browse…**).
-3. **Back up image** first.
-4. Add, rename or level cuts.
-5. Eject the card, put it back in the ZuluSCSI and power the 360 on.
+You can reach the card in either of two ways:
+
+- **Over the ZuluSCSI's USB-C port (no need to pull the card).** Put `EnableUSBMassStorage=1` in the
+  `[SCSI]` section of `zuluscsi.ini`. Route a USB-C extension cable from the Blaster to the outside of the
+  unit once. Then, with the 360 **powered off**, plug the cable into the PC: the ZuluSCSI powers up from USB
+  and the card shows up as a drive. This link is slow (about 1 MB/s), but Replay360 only writes what
+  changes, and **Back up image** copies only the used parts of the disk. A full card of clips takes minutes, not an hour.
+- **SD card in a USB card reader.** This is faster, but the card has to come out of the unit.
+
+Then:
+
+1. Start Replay360. It finds `HD1_512.hda` by itself (or use **Browse…**).
+2. **Back up image** first.
+3. Add, rename or level cuts.
+4. Click **Eject card**.
+5. **Unplug the USB cable before powering the 360 on.** If a computer is connected when the ZuluSCSI
+   boots, it starts as a USB drive and the 360 won't see its disk.
+
+**Restore backup…** puts the card back exactly as it was in a backup. It saves a backup of the card as it is now first.
 
 ## Command line
 
@@ -47,6 +60,8 @@ python import360.py level   G:\HD1_512.hda [3 7 ...] [--lufs -23] [--peak -8]
 python import360.py replace G:\HD1_512.hda 7 new.wav [--gain DB] [--no-match]
 python import360.py extract G:\HD1_512.hda 1 out.wav
 python import360.py undo    G:\HD1_512.hda undo\HD1_512.hda.undo-<time>.bin
+python import360.py backup  G:\HD1_512.hda D:\backups\today          # used areas only
+python import360.py restore G:\HD1_512.hda D:\backups\today\HD1_512.hda
 ```
 
 Needs Python 3.12+ and FFmpeg (`winget install Gyan.FFmpeg`). The GUI is `Replay360.pyw`.

@@ -8,6 +8,8 @@ Instant Replay disk image (ZuluSCSI HD1_512.hda) as 48K Linear cuts.
   python import360.py rename  G:\\HD1_512.hda 1 "PRICE IS RIGHT"
   python import360.py level   G:\\HD1_512.hda [3 7 ...] [--lufs -23] [--peak -8]
   python import360.py extract G:\\HD1_512.hda 1 out.wav
+  python import360.py backup  G:\\HD1_512.hda D:\\backups\\today
+  python import360.py restore G:\\HD1_512.hda D:\\backups\\today\\HD1_512.hda
   python import360.py undo    G:\\HD1_512.hda G:\\HD1_512.hda.undo-<time>.bin
 
 Every import first saves the sectors it is about to change to an .undo file next
@@ -31,7 +33,7 @@ TRASH_HDR = 0x480
 BITMAP_FIRST, BITMAP_SECTORS = 1, 24
 RATE = 48000
 NAME_MAX = 15
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.1.0'
 FROZEN = getattr(sys, 'frozen', False)          # running as the packaged Replay360.exe
 APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 BUNDLE_DIR = getattr(sys, '_MEIPASS', APP_DIR)  # where bundled files (ffmpeg.exe) are unpacked
@@ -475,6 +477,67 @@ def cmd_rename(a):
     print(f'undo file: {up}')
 
 
+META_SECTORS = 0x2000     # superblock, bitmap and directories all live below sector 0x441
+
+
+def used_ranges(d):
+    """(first sector, count) of everything that holds data: the metadata area + units marked used
+    in the bitmap. Free space is never read by the 360, so this is all a backup needs."""
+    bm = d.bitmap()
+    out = [[0, META_SECTORS]]
+    for u in range(META_SECTORS // UNIT, d.sectors // UNIT):
+        if bm[u // 8] & (0x80 >> (u % 8)):
+            s = u * UNIT
+            if out[-1][0] + out[-1][1] == s:
+                out[-1][1] += UNIT
+            else:
+                out.append([s, UNIT])
+    return out
+
+
+def copy_ranges(src, dst, ranges, chunk=2048):
+    done = 0
+    for s, n in ranges:
+        for k in range(0, n, chunk):
+            m = min(chunk, n - k)
+            src.seek((s + k) * SEC); data = src.read(m * SEC)
+            dst.seek((s + k) * SEC); dst.write(data)
+            done += len(data)
+    return done
+
+
+def cmd_backup(a):
+    """back up only the used parts of the image (fast even over the ZuluSCSI's slow USB).
+    The result is a full-size image: free space is zeros, which the 360 never reads."""
+    t0 = time.time()
+    d = Disk(a.image)
+    ranges = used_ranges(d)
+    size = os.path.getsize(a.image)
+    os.makedirs(a.dest, exist_ok=True)
+    out = os.path.join(a.dest, os.path.basename(a.image))
+    with open(out, 'wb') as f:
+        f.truncate(size)
+        n = copy_ranges(d.f, f, ranges)
+    ini = os.path.join(os.path.dirname(os.path.abspath(a.image)), 'zuluscsi.ini')
+    if os.path.isfile(ini):
+        shutil.copy2(ini, a.dest)
+    print(f'backed up {n / 1e6:.1f} MB in use ({len(ranges)} areas) of a {size / 1e9:.2f} GB image '
+          f'in {time.time() - t0:.0f} s -> {out}')
+
+
+def cmd_restore(a):
+    """put a backup back: writes the backup's used areas (and its bitmap, which frees everything else)"""
+    t0 = time.time()
+    b = Disk(a.backup)
+    if os.path.getsize(a.backup) != os.path.getsize(a.image):
+        sys.exit('backup and image are different sizes; not restoring')
+    ranges = used_ranges(b)
+    with open(a.image, 'r+b') as f:
+        n = copy_ranges(b.f, f, ranges)
+        f.flush(); os.fsync(f.fileno())
+    print(f'restored {n / 1e6:.1f} MB from {a.backup} in {time.time() - t0:.0f} s')
+
+
 def cmd_extract(a):
     d = Disk(a.image)
     hit = [s for i, s, _ in d.cuts() if i == a.index]
@@ -522,6 +585,10 @@ def main():
     s.add_argument('--lufs', type=float, default=MATCH_LUFS, help='target loudness, default -23 (EBU R128)')
     s.add_argument('--peak', type=float, default=MATCH_PEAK, help='peak ceiling in dBFS, default -8')
     s.set_defaults(fn=cmd_level)
+    s = sp.add_parser('backup', help='back up the used parts of the image to a folder')
+    s.add_argument('image'); s.add_argument('dest'); s.set_defaults(fn=cmd_backup)
+    s = sp.add_parser('restore', help='write a backup made by "backup" (or a full copy) back to the image')
+    s.add_argument('image'); s.add_argument('backup'); s.set_defaults(fn=cmd_restore)
     s = sp.add_parser('rename'); s.add_argument('image'); s.add_argument('index', type=int)
     s.add_argument('name', help='new name, max 15 characters (A-Z 0-9 space _ - .)'); s.set_defaults(fn=cmd_rename)
     s = sp.add_parser('extract'); s.add_argument('image'); s.add_argument('index', type=int)

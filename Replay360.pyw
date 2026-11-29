@@ -51,7 +51,7 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         self.geometry('820x560')
-        self.minsize(640, 420)
+        self.minsize(740, 420)
         try:
             ttk.Style().theme_use('vista')
         except tk.TclError:
@@ -71,15 +71,20 @@ class App(tk.Tk):
         self.combo.bind('<Return>', lambda e: self.refresh())
         ttk.Button(top, text='Browse…', command=self.browse).pack(side='left')
         ttk.Button(top, text='Rescan drives', command=self.scan).pack(side='left', padx=(6, 0))
+        ttk.Button(top, text='Eject card', command=self.eject).pack(side='left', padx=(6, 0))
 
-        bar = ttk.Frame(self, padding=(8, 0)); bar.pack(fill='x')
         self.buttons = []
+        cuts = ttk.Frame(self, padding=(8, 0)); cuts.pack(fill='x')       # row 1: working on cuts
         for text, cmd in [('Add audio files…', self.add_files), ('Rename cut…', self.rename), ('Match levels…', self.match_levels),
-                          ('Replace cut audio…', self.replace), ('Save cut as WAV…', self.extract),
-                          ('Undo an import…', self.undo), ('Back up image', self.backup), ('Refresh', self.refresh)]:
-            b = ttk.Button(bar, text=text, command=cmd); b.pack(side='left', padx=(0, 6), pady=4)
+                          ('Replace cut audio…', self.replace), ('Save cut as WAV…', self.extract)]:
+            b = ttk.Button(cuts, text=text, command=cmd); b.pack(side='left', padx=(0, 6), pady=(4, 2))
             self.buttons.append(b)
-        ttk.Button(bar, text='Open clips folder', command=lambda: os.startfile(CLIPS_DIR)).pack(side='right')
+        ttk.Button(cuts, text='Open clips folder', command=lambda: os.startfile(CLIPS_DIR)).pack(side='right')
+        bar = ttk.Frame(self, padding=(8, 0)); bar.pack(fill='x')         # row 2: the card + level settings
+        for text, cmd in [('Back up image', self.backup), ('Restore backup…', self.restore),
+                          ('Undo an import…', self.undo), ('Refresh', self.refresh)]:
+            b = ttk.Button(bar, text=text, command=cmd); b.pack(side='left', padx=(0, 6), pady=(2, 4))
+            self.buttons.append(b)
         ttk.Label(bar, text='dB').pack(side='right', padx=(2, 12))
         ttk.Spinbox(bar, from_=-30, to=10, increment=1, width=5, textvariable=self.gain).pack(side='right')
         ttk.Label(bar, text='Level trim:').pack(side='right', padx=(0, 4))
@@ -146,7 +151,8 @@ class App(tk.Tk):
         if hits:
             self.refresh()
         else:
-            self.status.set('No HD1_512.hda found on any drive. Put the SD card in the reader, then Rescan.')
+            self.status.set('No HD1_512.hda found. With the 360 OFF, connect the ZuluSCSI USB cable '
+                            '(or put the SD card in a reader), then Rescan.')
 
     def browse(self):
         p = filedialog.askopenfilename(title='Instant Replay disk image', filetypes=[('ZuluSCSI image', '*.hda *.img'), ('All', '*.*')])
@@ -381,19 +387,67 @@ class App(tk.Tk):
         if not p:
             return
         dest_dir = os.path.join(BACKUP_DIR, time.strftime('backup-%Y%m%d-%H%M%S'))
-        def work():
-            try:
-                os.makedirs(dest_dir, exist_ok=True)
-                shutil.copy2(p, dest_dir)
-                ini = os.path.join(os.path.dirname(p), 'zuluscsi.ini')
-                if os.path.isfile(ini):
-                    shutil.copy2(ini, dest_dir)
-                return True, dest_dir
-            except OSError as e:
-                return False, str(e)
-        self.background('Backing up the image (3.2 GB, about 30 s from the card reader)…', work,
-                        lambda r: (self.say(('OK   backup -> ' if r[0] else 'FAIL backup: ') + r[1]),
+        self.background('Backing up the used parts of the image (about 2 min over the ZuluSCSI USB, seconds from a card reader)…',
+                        lambda: run_core(ir.cmd_backup, image=p, dest=dest_dir),
+                        lambda r: (self.say(('OK   ' if r[0] else 'FAIL backup: ') + r[1]),
                                    self.status.set('Backup done.' if r[0] else 'Backup failed.')))
+
+    def restore(self):
+        p = self.need_image()
+        if not p:
+            return
+        b = filedialog.askopenfilename(title='Backup to restore (the HD1_512.hda inside a backup folder)',
+                                       initialdir=BACKUP_DIR, filetypes=[('Disk image', '*.hda'), ('All', '*.*')])
+        if not b:
+            return
+        if os.path.normcase(os.path.abspath(b)) == os.path.normcase(os.path.abspath(p)):
+            messagebox.showerror('Replay360', 'That is the card image itself. Pick a backup.'); return
+        if not messagebox.askyesno('Restore backup',
+                                   f'Put the card back exactly as it was in\n{b}\n\n'
+                                   'Every cut added, changed or recorded since that backup will be LOST.\n'
+                                   'A fresh backup of the card as it is now is made first, just in case.\n\nRestore?',
+                                   icon='warning'):
+            return
+        safety = os.path.join(BACKUP_DIR, time.strftime('before-restore-%Y%m%d-%H%M%S'))
+        def work():
+            r1 = run_core(ir.cmd_backup, image=p, dest=safety)
+            if not r1[0]:
+                return False, 'safety backup failed, nothing restored: ' + r1[1]
+            r2 = run_core(ir.cmd_restore, image=p, backup=b)
+            return r2[0], r1[1] + '\n' + r2[1]
+        def done(r):
+            for line in r[1].splitlines():
+                self.say(('OK   ' if r[0] else 'FAIL ') + line)
+            if not r[0]:
+                messagebox.showerror('Replay360', r[1])
+            self.refresh()
+        self.background('Saving a safety backup, then restoring…', work, done)
+
+    def eject(self):
+        """safely remove the drive the image is on (card reader or the ZuluSCSI's own USB)"""
+        p = self.image.get().strip().strip('"')
+        drive = os.path.splitdrive(p)[0]
+        if not drive:
+            messagebox.showinfo('Replay360', 'No card selected.'); return
+        import subprocess
+        ps = (f"$d=(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{drive}');"
+              "if($d){$d.InvokeVerb('Eject')}")
+        subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, **ir.NOWIN)
+        for _ in range(20):
+            if not os.path.exists(drive + '\\'):
+                break
+            time.sleep(0.25)
+        if os.path.exists(drive + '\\'):
+            messagebox.showwarning('Replay360', f'{drive} could not be ejected (is a file on it still open?).\n'
+                                   'Close other programs using it and try again.')
+            return
+        self.tree.delete(*self.tree.get_children())
+        self.status.set(f'{drive} ejected.')
+        self.say(f'OK   ejected {drive}')
+        messagebox.showinfo('Replay360', f'{drive} is safe to remove.\n\n'
+                            'If the card is connected through the ZuluSCSI\'s USB cable: unplug the USB cable '
+                            'BEFORE you power the 360 on. With a computer connected, the ZuluSCSI starts as a '
+                            'USB drive and the 360 will not see its disk.')
 
 
 def selftest(image, log):

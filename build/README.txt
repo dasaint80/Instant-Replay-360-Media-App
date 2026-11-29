@@ -7,11 +7,14 @@ What it does
   match their levels, replace a cut's audio, save a cut as WAV, and undo changes.
 
 Before you start
-  1. Power the Instant Replay OFF, take the SD card out, and put it in a USB card reader.
-     (Don't use the ZuluSCSI's own USB port - it is far too slow.)
-  2. Start Replay360. It finds HD1_512.hda on the card by itself (or use Browse...).
+  1. Power the Instant Replay OFF. Then EITHER plug the ZuluSCSI's USB-C cable into this PC
+     (needs EnableUSBMassStorage=1 in zuluscsi.ini) OR put the SD card in a USB card reader.
+  2. Start Replay360. It finds HD1_512.hda by itself (or use Browse...).
   3. Click "Back up image" first. Backups go to Documents\Replay360\backups.
-  4. When done, eject the card, put it back in the ZuluSCSI, and power the 360 on.
+     Only the used parts are copied, so it takes a couple of minutes even over the slow ZuluSCSI USB.
+  4. When done, click "Eject card".
+  5. UNPLUG THE USB CABLE BEFORE POWERING THE 360 ON - with a computer connected the ZuluSCSI
+     starts as a USB drive and the 360 will not see its disk. (Or put the SD card back.)
 
 Folders (created in Documents\Replay360)
   clips     put audio you want to add here ("Open clips folder" button)
