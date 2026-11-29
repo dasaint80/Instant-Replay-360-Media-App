@@ -71,5 +71,10 @@ so test on a copy of your image and keep backups.
 
 ## License
 
-Replay360's own code: all rights reserved for now. The installer bundles FFmpeg (GPL v3), whose license
-is installed next to it as `FFmpeg-LICENSE.txt`.
+Replay360's own code: all rights reserved for now.
+
+The installer bundles an unmodified **FFmpeg 9.1** Windows build (`9.1-full_build` from
+[gyan.dev](https://www.gyan.dev/ffmpeg/builds/)), licensed under the **GPL v3**. Its license is installed
+next to it as `FFmpeg-LICENSE.txt`. FFmpeg's source code is available from
+[ffmpeg.org/download](https://ffmpeg.org/download.html) (release 9.1), and the build configuration from gyan.dev.
+Replay360 runs `ffmpeg.exe` as a separate program and doesn't link to it.

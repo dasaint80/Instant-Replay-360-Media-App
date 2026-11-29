@@ -25,5 +25,5 @@ Notes
   - Only cuts recorded as 48K Linear can be replaced or saved as WAV
     (AC-2 cuts recorded on the 360 are compressed with a codec nothing else can read).
 
-Replay360 includes FFmpeg (ffmpeg.exe, https://ffmpeg.org), licensed under the GPL v3;
-see FFmpeg-LICENSE.txt.
+Replay360 includes an unmodified FFmpeg 9.1 build (ffmpeg.exe, from https://www.gyan.dev/ffmpeg/builds/),
+licensed under the GPL v3; see FFmpeg-LICENSE.txt. FFmpeg source code: https://ffmpeg.org/download.html
