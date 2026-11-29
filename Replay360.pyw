@@ -1,0 +1,431 @@
+"""
+Replay360 - Windows GUI for import360.py.
+Adds MP3/WAV/any audio to a 360 Systems Instant Replay disk image (HD1_512.hda) as 48K Linear cuts.
+Double-click to run (pythonw), or:  pythonw Replay360.pyw
+"""
+import argparse, contextlib, glob, io, os, shutil, string, sys, threading, time
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import import360 as ir
+
+BACKUP_DIR = ir.data_dir('backups')
+CLIPS_DIR = ir.data_dir('clips')          # drop audio to import here
+AUDIO_TYPES = [('Audio files', '*.mp3 *.wav *.aif *.aiff *.flac *.m4a *.ogg *.wma'), ('All files', '*.*')]
+
+
+def run_core(fn, **kw):
+    """call an import360 cmd_* function; return (ok, text output)"""
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            fn(argparse.Namespace(**kw))
+        return True, buf.getvalue().strip()
+    except SystemExit as e:
+        return False, (buf.getvalue() + str(e.code or '')).strip()
+    except Exception as e:
+        return False, (buf.getvalue() + f'{type(e).__name__}: {e}').strip()
+
+
+def find_images():
+    hits = []
+    for L in string.ascii_uppercase[2:]:
+        p = f'{L}:\\HD1_512.hda'
+        try:
+            if os.path.isfile(p):
+                hits.append(p)
+        except OSError:
+            pass
+    return hits
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f'Replay360 {ir.APP_VERSION} - Instant Replay cut importer')
+        ico = os.path.join(ir.BUNDLE_DIR, 'replay360.ico')
+        if os.path.isfile(ico):
+            try:
+                self.iconbitmap(ico)
+            except tk.TclError:
+                pass
+        self.geometry('820x560')
+        self.minsize(640, 420)
+        try:
+            ttk.Style().theme_use('vista')
+        except tk.TclError:
+            pass
+        self.busy = False
+        self.image = tk.StringVar()
+        self.status = tk.StringVar(value='Pick the disk image (HD1_512.hda on the SD card).')
+        os.makedirs(CLIPS_DIR, exist_ok=True)
+        self.gain = tk.StringVar(value='0')
+        self.match = tk.BooleanVar(value=True)       # new audio comes in at the same level as the other cuts
+
+        top = ttk.Frame(self, padding=8); top.pack(fill='x')
+        ttk.Label(top, text='Disk image:').pack(side='left')
+        self.combo = ttk.Combobox(top, textvariable=self.image, width=60)
+        self.combo.pack(side='left', fill='x', expand=True, padx=6)
+        self.combo.bind('<<ComboboxSelected>>', lambda e: self.refresh())
+        self.combo.bind('<Return>', lambda e: self.refresh())
+        ttk.Button(top, text='Browse…', command=self.browse).pack(side='left')
+        ttk.Button(top, text='Rescan drives', command=self.scan).pack(side='left', padx=(6, 0))
+
+        bar = ttk.Frame(self, padding=(8, 0)); bar.pack(fill='x')
+        self.buttons = []
+        for text, cmd in [('Add audio files…', self.add_files), ('Rename cut…', self.rename), ('Match levels…', self.match_levels),
+                          ('Replace cut audio…', self.replace), ('Save cut as WAV…', self.extract),
+                          ('Undo an import…', self.undo), ('Back up image', self.backup), ('Refresh', self.refresh)]:
+            b = ttk.Button(bar, text=text, command=cmd); b.pack(side='left', padx=(0, 6), pady=4)
+            self.buttons.append(b)
+        ttk.Button(bar, text='Open clips folder', command=lambda: os.startfile(CLIPS_DIR)).pack(side='right')
+        ttk.Label(bar, text='dB').pack(side='right', padx=(2, 12))
+        ttk.Spinbox(bar, from_=-30, to=10, increment=1, width=5, textvariable=self.gain).pack(side='right')
+        ttk.Label(bar, text='Level trim:').pack(side='right', padx=(0, 4))
+        ttk.Checkbutton(bar, text='Match level (-23 LUFS)', variable=self.match).pack(side='right', padx=(0, 12))
+
+        mid = ttk.Frame(self, padding=8); mid.pack(fill='both', expand=True)
+        cols = ('idx', 'name', 'fmt', 'len', 'sector')
+        self.tree = ttk.Treeview(mid, columns=cols, show='headings', selectmode='browse')
+        for c, t, w, anc in [('idx', 'Cut', 60, 'center'), ('name', 'Name', 220, 'w'), ('fmt', 'Format', 110, 'w'),
+                             ('len', 'Length', 90, 'e'), ('sector', 'Disk sector', 110, 'e')]:
+            self.tree.heading(c, text=t); self.tree.column(c, width=w, anchor=anc)
+        sb = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side='left', fill='both', expand=True); sb.pack(side='left', fill='y')
+        self.tree.bind('<Double-1>', lambda e: self.extract())
+        self.tree.bind('<F2>', lambda e: self.rename())
+
+        self.log = tk.Text(self, height=7, wrap='word', state='disabled', font=('Consolas', 9))
+        self.log.pack(fill='x', padx=8)
+        self.prog = ttk.Progressbar(self, mode='indeterminate')
+        self.prog.pack(fill='x', padx=8, pady=(6, 0))
+        ttk.Label(self, textvariable=self.status, padding=(8, 4)).pack(fill='x')
+
+        self.scan()
+
+    # ---- helpers ---------------------------------------------------------
+    def say(self, text):
+        self.log.configure(state='normal')
+        self.log.insert('end', time.strftime('%H:%M:%S  ') + text + '\n')
+        self.log.see('end'); self.log.configure(state='disabled')
+
+    def set_busy(self, on, msg=None):
+        self.busy = on
+        for b in self.buttons:
+            b.configure(state='disabled' if on else 'normal')
+        if on:
+            self.prog.start(12)
+        else:
+            self.prog.stop()
+        if msg:
+            self.status.set(msg)
+
+    def background(self, msg, work, done):
+        """run work() in a thread, then done(result) on the UI thread"""
+        self.set_busy(True, msg)
+        def t():
+            r = work()
+            self.after(0, lambda: (self.set_busy(False), done(r)))
+        threading.Thread(target=t, daemon=True).start()
+
+    def need_image(self):
+        p = self.image.get().strip().strip('"')
+        if not p or not os.path.isfile(p):
+            messagebox.showwarning('Replay360', 'Choose the disk image first (HD1_512.hda on the SD card).')
+            return None
+        return p
+
+    # ---- actions ---------------------------------------------------------
+    def scan(self):
+        hits = find_images()
+        self.combo['values'] = hits
+        if hits and not os.path.isfile(self.image.get()):
+            self.image.set(hits[0])
+        if hits:
+            self.refresh()
+        else:
+            self.status.set('No HD1_512.hda found on any drive. Put the SD card in the reader, then Rescan.')
+
+    def browse(self):
+        p = filedialog.askopenfilename(title='Instant Replay disk image', filetypes=[('ZuluSCSI image', '*.hda *.img'), ('All', '*.*')])
+        if p:
+            self.image.set(os.path.normpath(p)); self.refresh()
+
+    def refresh(self):
+        p = self.need_image()
+        if not p:
+            return
+        self.tree.delete(*self.tree.get_children())
+        try:
+            d = ir.Disk(p)
+        except SystemExit as e:
+            self.status.set(str(e.code)); return
+        try:
+            bm = d.bitmap()
+            free = sum(1 for u in range(ir.FIRST_CUT_SECTOR // ir.UNIT, d.sectors // ir.UNIT)
+                       if not bm[u // 8] & (0x80 >> (u % 8)))
+            fb = free * ir.UNIT * ir.SEC
+            cuts = sorted(d.cuts())
+            for idx, sec, _ in cuts:
+                name, lin, alen, secs = ir.cut_info(d, sec)
+                m, s = divmod(secs, 60)
+                self.tree.insert('', 'end', iid=str(idx), values=(f'{idx:03d}', name, '48K Linear' if lin else 'AC-2',
+                                                                  f'{int(m)}:{s:05.2f}', f'{sec:#x}'))
+        finally:
+            d.f.close()
+        self.status.set(f'{len(cuts)} cuts  ·  {fb / 1e9:.2f} GB free (about {fb / (ir.RATE * 4) / 60:.0f} min of 48K Linear)'
+                        f'  ·  {d.sectors * ir.SEC / 1e9:.2f} GB disk')
+
+    def get_gain(self):
+        try:
+            g = float(self.gain.get())
+        except ValueError:
+            messagebox.showwarning('Replay360', 'Level trim must be a number of dB, e.g. -6 or 0.')
+            return None
+        if not -30 <= g <= 10:
+            messagebox.showwarning('Replay360', 'Level trim must be between -30 and +10 dB.')
+            return None
+        return g
+
+    def add_files(self):
+        g = self.get_gain()
+        if g is None:
+            return
+        p = self.need_image()
+        if not p:
+            return
+        files = filedialog.askopenfilenames(title='Audio to add as cuts', filetypes=AUDIO_TYPES, initialdir=CLIPS_DIR)
+        if not files:
+            return
+        jobs = []
+        for f in files:
+            default = ir.name_from_file(f)
+            if len(files) == 1:
+                n = self.ask_name('Cut name', f'Name for {os.path.basename(f)} (max {ir.NAME_MAX} characters):', default)
+                if n is None:
+                    return
+                default = n
+            jobs.append((f, default))
+
+        m = self.match.get()
+        def work():
+            out = []
+            for f, n in jobs:
+                out.append((f, *run_core(ir.cmd_import, image=p, audio=f, name=n, index=None, gain=g, match=m)))
+            return out
+
+        def done(results):
+            for f, ok, text in results:
+                self.say(('OK   ' if ok else 'FAIL ') + os.path.basename(f) + ': ' + text.replace('\n', ' | '))
+            bad = [r for r in results if not r[1]]
+            self.refresh()
+            if bad:
+                messagebox.showerror('Replay360', f'{len(bad)} of {len(results)} files failed. See the log.')
+        self.background(f'Converting and writing {len(jobs)} file(s)…', work, done)
+
+    def replace(self):
+        g = self.get_gain()
+        p = self.need_image()
+        sel = self.tree.selection()
+        if g is None or not p or not sel:
+            if p and g is not None:
+                messagebox.showinfo('Replay360', 'Select the cut to replace in the list first.')
+            return
+        idx = int(sel[0]); name = self.tree.item(sel[0])['values'][1]
+        f = filedialog.askopenfilename(title=f'New audio for cut {idx:03d} {name}', filetypes=AUDIO_TYPES, initialdir=CLIPS_DIR)
+        if not f:
+            return
+        m = self.match.get()
+        lvl = (f'matched to -23 LUFS{f" {g:+g} dB" if g else ""}' if m else f'at {g:+g} dB')
+        if not messagebox.askyesno('Replay360', f'Replace the audio of cut {idx:03d} "{name}" with\n{os.path.basename(f)}'
+                                   f', {lvl}?\n\nThe cut keeps its number, name and hot-keys. Undo is saved.'):
+            return
+        def done(r):
+            self.say(('OK   ' if r[0] else 'FAIL ') + r[1].replace('\n', ' | '))
+            if not r[0]:
+                messagebox.showerror('Replay360', r[1])
+            self.refresh()
+        self.background('Converting and replacing…', lambda: run_core(ir.cmd_replace, image=p, index=idx, audio=f, gain=g, match=m), done)
+
+    def ask_name(self, title, prompt, initial):
+        """name dialog with a live preview of what the 360's screen will show; returns cleaned name or None"""
+        w = tk.Toplevel(self); w.title(title); w.transient(self); w.resizable(False, False)
+        f = ttk.Frame(w, padding=12); f.pack(fill='both')
+        ttk.Label(f, text=prompt).pack(anchor='w')
+        v = tk.StringVar(value=initial)
+        e = ttk.Entry(f, textvariable=v, width=30, font=('Consolas', 11)); e.pack(fill='x', pady=(4, 8))
+        ttk.Label(f, text='The 360 will show:').pack(anchor='w')
+        prev = tk.Label(f, font=('Consolas', 16, 'bold'), bg='black', fg='#7CFC00', anchor='w', padx=8, pady=4)
+        prev.pack(fill='x')
+        info = ttk.Label(f, foreground='gray'); info.pack(anchor='w', pady=(4, 0))
+        result = []
+
+        def upd(*_):
+            raw = v.get()
+            n = ir.clean_name(raw) if raw.strip() else ''
+            prev.configure(text=n.ljust(ir.NAME_MAX) + '|')
+            notes = [f'{len(n)}/{ir.NAME_MAX} characters']
+            typed = ''.join(c for c in raw.upper() if c.isalnum() or c in ' _-.').strip()
+            if len(typed) > ir.NAME_MAX:
+                notes.append('too long, the end is cut off')
+            if any(not (c.isalnum() or c in ' _-.') for c in raw):
+                notes.append('symbols removed')
+            info.configure(text='  ·  '.join(notes))
+        v.trace_add('write', upd); upd()
+
+        def ok(*_):
+            if v.get().strip():
+                result.append(ir.clean_name(v.get()))
+            w.destroy()
+        b = ttk.Frame(f); b.pack(fill='x', pady=(10, 0))
+        ttk.Button(b, text='Cancel', command=w.destroy).pack(side='right')
+        ttk.Button(b, text='OK', command=ok).pack(side='right', padx=6)
+        e.bind('<Return>', ok); w.bind('<Escape>', lambda _: w.destroy())
+        e.focus_set(); e.select_range(0, 'end')
+        w.grab_set(); self.wait_window(w)
+        return result[0] if result else None
+
+    def rename(self):
+        p = self.need_image()
+        sel = self.tree.selection()
+        if not p or not sel:
+            if p:
+                messagebox.showinfo('Replay360', 'Select the cut to rename in the list first.')
+            return
+        idx = int(sel[0]); old = str(self.tree.item(sel[0])['values'][1])
+        new = self.ask_name('Rename cut', f'New name for cut {idx:03d} "{old}" (max {ir.NAME_MAX} characters):', old)
+        if not new or new == old:
+            return
+        def done(r):
+            self.say(('OK   ' if r[0] else 'FAIL ') + r[1].replace('\n', ' | '))
+            if not r[0]:
+                messagebox.showerror('Replay360', r[1])
+            self.refresh()
+            if self.tree.exists(str(idx)):
+                self.tree.selection_set(str(idx)); self.tree.see(str(idx))
+        self.background('Renaming…', lambda: run_core(ir.cmd_rename, image=p, index=idx, name=new), done)
+
+    def match_levels(self):
+        """make every cut (or just the selected one) the same loudness: -23 LUFS, peaks held under -8 dBFS"""
+        p = self.need_image()
+        if not p:
+            return
+        sel = self.tree.selection()
+        choice = messagebox.askyesnocancel(
+            'Match levels',
+            'Make cuts the same loudness (-23 LUFS, peaks kept below -8 dBFS)?\n\n'
+            'Yes = ALL cuts\nNo = only the selected cut\n\n'
+            'Loud clips are turned down, quiet ones up. Undo is saved.')
+        if choice is None:
+            return
+        if choice is False:
+            if not sel:
+                messagebox.showinfo('Replay360', 'Select a cut in the list first.'); return
+            idx = [int(sel[0])]
+        else:
+            idx = []
+        def done(r):
+            for line in r[1].splitlines():
+                self.say(('OK   ' if r[0] else 'FAIL ') + line.strip())
+            if not r[0]:
+                messagebox.showerror('Replay360', r[1])
+            self.refresh()
+        self.background('Measuring and leveling cuts…',
+                        lambda: run_core(ir.cmd_level, image=p, index=idx, lufs=ir.MATCH_LUFS, peak=ir.MATCH_PEAK), done)
+
+    def extract(self):
+        p = self.need_image()
+        sel = self.tree.selection()
+        if not p or not sel:
+            if p:
+                messagebox.showinfo('Replay360', 'Select a cut in the list first.')
+            return
+        idx = int(sel[0]); name = self.tree.item(sel[0])['values'][1]
+        out = filedialog.asksaveasfilename(title='Save cut as WAV', defaultextension='.wav',
+                                           initialfile=f'{idx:03d} {name}.wav', filetypes=[('WAV', '*.wav')])
+        if not out:
+            return
+        self.background('Extracting…', lambda: run_core(ir.cmd_extract, image=p, index=idx, out=out),
+                        lambda r: (self.say(('OK   ' if r[0] else 'FAIL ') + r[1]),
+                                   None if r[0] else messagebox.showerror('Replay360', r[1])))
+
+    def undo(self):
+        p = self.need_image()
+        if not p:
+            return
+        cands = sorted(glob.glob(os.path.join(glob.escape(ir.UNDO_DIR), os.path.basename(p) + '.undo-*.bin')), key=os.path.getmtime)
+        uf = filedialog.askopenfilename(title='Pick the undo file of the import to reverse (newest first undoes last)',
+                                        initialdir=ir.UNDO_DIR,
+                                        initialfile=os.path.basename(cands[-1]) if cands else '',
+                                        filetypes=[('Undo file', '*.undo-*.bin')])
+        if not uf:
+            return
+        if not messagebox.askyesno('Replay360', 'Put the disk back the way it was before that import?\n\n'
+                                   'Undo imports newest-first: reversing an older one while newer imports '
+                                   'exist would corrupt them.\n\n' + os.path.basename(uf)):
+            return
+        def done(r):
+            self.say(('OK   ' if r[0] else 'FAIL ') + 'undo ' + os.path.basename(uf) + ': ' + r[1])
+            if r[0]:
+                try:
+                    os.rename(uf, uf + '.used')
+                except OSError:
+                    pass
+            self.refresh()
+        self.background('Undoing…', lambda: run_core(ir.cmd_undo, image=p, undofile=uf), done)
+
+    def backup(self):
+        p = self.need_image()
+        if not p:
+            return
+        dest_dir = os.path.join(BACKUP_DIR, time.strftime('backup-%Y%m%d-%H%M%S'))
+        def work():
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.copy2(p, dest_dir)
+                ini = os.path.join(os.path.dirname(p), 'zuluscsi.ini')
+                if os.path.isfile(ini):
+                    shutil.copy2(ini, dest_dir)
+                return True, dest_dir
+            except OSError as e:
+                return False, str(e)
+        self.background('Backing up the image (3.2 GB, about 30 s from the card reader)…', work,
+                        lambda r: (self.say(('OK   backup -> ' if r[0] else 'FAIL backup: ') + r[1]),
+                                   self.status.set('Backup done.' if r[0] else 'Backup failed.')))
+
+
+def selftest(image, log):
+    """Replay360.exe --selftest IMAGE LOG : import a generated tone into IMAGE (a COPY!) and list it.
+    Checks that the bundled FFmpeg and the import path work on this PC."""
+    import subprocess, tempfile
+    lines = [f'Replay360 {ir.APP_VERSION}  frozen={ir.FROZEN}  app={ir.APP_DIR}']
+    ff = ir.find_ffmpeg()
+    lines.append(f'ffmpeg: {ff}')
+    tone = os.path.join(tempfile.gettempdir(), 'replay360-selftest.wav')
+    subprocess.run([ff, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=2', tone],
+                   stdin=subprocess.DEVNULL, capture_output=True, **ir.NOWIN)
+    for fn, kw in [(ir.cmd_import, dict(image=image, audio=tone, name='SELFTEST', index=None, gain=0.0, match=True)),
+                   (ir.cmd_list, dict(image=image))]:
+        lines.append(run_core(fn, **kw)[1])
+    with open(log, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == '--selftest':
+        selftest(sys.argv[2], sys.argv[3])
+    else:
+        try:
+            App().mainloop()
+        except Exception:                         # a windowed .exe has no console: log it and say so
+            import traceback, tempfile
+            log = os.path.join(tempfile.gettempdir(), 'Replay360-error.log')
+            with open(log, 'w') as f:
+                traceback.print_exc(file=f)
+            try:
+                messagebox.showerror('Replay360', f'Replay360 hit an error and has to close.\n\nDetails: {log}')
+            except Exception:
+                pass
+            raise

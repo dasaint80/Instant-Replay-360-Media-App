@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+
+# undo files hold raw card sectors (audio) - never commit
+undo/
+*.undo-*.bin
+
+# disk images
+*.hda
+*.img
+
+# build output (rebuild with build\build.bat; installers go on GitHub Releases)
+build/work/
+build/dist/
+build/ffmpeg/
+build/installer/
+build/*.spec
+
+# one-off scripts for a specific card
+rename-*.py
