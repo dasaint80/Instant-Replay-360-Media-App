@@ -71,7 +71,7 @@ so test on a copy of your image and keep backups.
 
 ## License
 
-Replay360's own code: all rights reserved for now.
+Replay360's own code is released under the [MIT License](LICENSE).
 
 The installer bundles an unmodified **FFmpeg 9.1** Windows build (`9.1-full_build` from
 [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)), licensed under the **GPL v3**. Its license is installed
