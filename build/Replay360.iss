@@ -1,5 +1,5 @@
 ; Inno Setup script for Replay360. Build with build.bat (or ISCC.exe Replay360.iss).
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 
 [Setup]
 AppId={{6F3E2A0B-3600-4D55-9C1A-52A1C0FFEE36}

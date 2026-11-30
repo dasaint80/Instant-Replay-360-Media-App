@@ -24,6 +24,7 @@ Disk layout (reverse-engineered from a DR-552, firmware 2.035; see notes):
   audio             48 kHz stereo, signed 16-bit big-endian, interleaved
 """
 import argparse, base64, glob, os, re, shutil, struct, subprocess, sys, time, zlib
+import wifi360
 
 SEC = 512
 UNIT = 64                     # sectors per allocation unit
@@ -33,7 +34,7 @@ TRASH_HDR = 0x480
 BITMAP_FIRST, BITMAP_SECTORS = 1, 24
 RATE = 48000
 NAME_MAX = 15
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.2.0'
 FROZEN = getattr(sys, 'frozen', False)          # running as the packaged Replay360.exe
 APP_DIR = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 BUNDLE_DIR = getattr(sys, '_MEIPASS', APP_DIR)  # where bundled files (ffmpeg.exe) are unpacked
@@ -62,10 +63,43 @@ FILE_HDR_PREFIX = bytes.fromhex('03 00 00 5e 01 01 00 15 01')   # + size(4) + da
 DATE = bytes.fromhex('5e 01 01')
 
 
+def open_image(path, writable=False):
+    """a local image file, or a Blaster on Wi-Fi ("wifi://replay360.local")"""
+    if wifi360.is_remote(path):
+        return wifi360.RemoteImage(path, writable)
+    return open(path, 'r+b' if writable else 'rb')
+
+
+def image_size(path):
+    if wifi360.is_remote(path):
+        return wifi360.RemoteImage(path).size
+    return os.path.getsize(path)
+
+
+def image_basename(path, f=None):
+    if wifi360.is_remote(path):
+        return (f.name if f is not None else wifi360.RemoteImage(path).name)
+    return os.path.basename(path)
+
+
+def sync_image(f):
+    """make writes durable: fsync a local file; upload the pending patch for Wi-Fi"""
+    if hasattr(f, 'commit'):
+        r = f.commit()
+        if r is not None:
+            print(f'sent to the Blaster over Wi-Fi: {f.pending_sectors()} sectors waiting. '
+                  'POWER-CYCLE THE 360 to apply them.')
+    else:
+        f.flush(); os.fsync(f.fileno())
+
+
 class Disk:
     def __init__(self, path, writable=False):
         self.path = path
-        self.f = open(path, 'r+b' if writable else 'rb')
+        try:
+            self.f = open_image(path, writable)
+        except wifi360.DeviceError as e:
+            sys.exit(str(e))
         self.undo = {}          # sector -> original bytes
         sb = self.rd(0)
         self.sectors = int.from_bytes(sb[0:3], 'big')
@@ -205,7 +239,7 @@ class Disk:
     def save_undo(self):
         # kept on the PC, never on the SD card (ZuluSCSI scans the card for HD* image files)
         os.makedirs(UNDO_DIR, exist_ok=True)
-        base = os.path.join(UNDO_DIR, os.path.basename(self.path))
+        base = os.path.join(UNDO_DIR, image_basename(self.path, self.f))
         stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
         p = f'{base}.undo-{stamp}.bin'
         while os.path.exists(p):         # several imports in the same second
@@ -342,7 +376,7 @@ def cmd_level(a):
               f'  ({gain:+.1f} dB)')
     if not done:
         sys.exit('no cuts changed')
-    d.f.flush(); os.fsync(d.f.fileno())
+    sync_image(d.f)
     up = d.save_undo()
     print(f'leveled {done} cut(s) to {a.lufs:g} LUFS, peaks <= {a.peak:g} dBFS')
     print(f'undo file: {up}')
@@ -406,7 +440,7 @@ def cmd_import(a):
     d.mark_used(u0, units)
     d.carve_trash(H, H + nsec)
     d.add_dir_entry(index, H)
-    d.f.flush(); os.fsync(d.f.fileno())
+    sync_image(d.f)
     up = d.save_undo()
     print(f'imported "{name}" as cut {index:03d}: {len(pcm) / 4 / RATE:.2f} s, 48K Linear'
           + (f', {lvl}' if lvl else '') + ', '
@@ -448,7 +482,7 @@ def cmd_replace(a):
     d.wr(H + 1, bytes(cart))
     h = bytearray(hdr); h[9:13] = (0x400 + len(pcm)).to_bytes(4, 'big')
     d.wr(H, bytes(h))
-    d.f.flush(); os.fsync(d.f.fileno())
+    sync_image(d.f)
     up = d.save_undo()
     print(f'replaced audio of cut {a.index:03d} "{name}": {len(pcm) / 4 / RATE:.2f} s'
           + (f', {lvl}' if lvl else ''))
@@ -471,7 +505,7 @@ def cmd_rename(a):
     cart[0x182:0x1AA] = b'\0' * 0x28
     cart[0x182:0x182 + NAME_MAX] = new.encode('ascii').ljust(NAME_MAX, b' ')
     d.wr(H + 1, bytes(cart))
-    d.f.flush(); os.fsync(d.f.fileno())
+    sync_image(d.f)
     up = d.save_undo()
     print(f'renamed cut {a.index:03d}: "{old}" -> "{new}"')
     print(f'undo file: {up}')
@@ -512,14 +546,14 @@ def cmd_backup(a):
     t0 = time.time()
     d = Disk(a.image)
     ranges = used_ranges(d)
-    size = os.path.getsize(a.image)
+    size = d.f.size if wifi360.is_remote(a.image) else os.path.getsize(a.image)
     os.makedirs(a.dest, exist_ok=True)
-    out = os.path.join(a.dest, os.path.basename(a.image))
+    out = os.path.join(a.dest, image_basename(a.image, d.f))
     with open(out, 'wb') as f:
         f.truncate(size)
         n = copy_ranges(d.f, f, ranges)
-    ini = os.path.join(os.path.dirname(os.path.abspath(a.image)), 'zuluscsi.ini')
-    if os.path.isfile(ini):
+    ini = '' if wifi360.is_remote(a.image) else os.path.join(os.path.dirname(os.path.abspath(a.image)), 'zuluscsi.ini')
+    if ini and os.path.isfile(ini):
         shutil.copy2(ini, a.dest)
     print(f'backed up {n / 1e6:.1f} MB in use ({len(ranges)} areas) of a {size / 1e9:.2f} GB image '
           f'in {time.time() - t0:.0f} s -> {out}')
@@ -529,12 +563,12 @@ def cmd_restore(a):
     """put a backup back: writes the backup's used areas (and its bitmap, which frees everything else)"""
     t0 = time.time()
     b = Disk(a.backup)
-    if os.path.getsize(a.backup) != os.path.getsize(a.image):
+    if os.path.getsize(a.backup) != image_size(a.image):
         sys.exit('backup and image are different sizes; not restoring')
     ranges = used_ranges(b)
-    with open(a.image, 'r+b') as f:
+    with open_image(a.image, True) as f:
         n = copy_ranges(b.f, f, ranges)
-        f.flush(); os.fsync(f.fileno())
+        sync_image(f)
     print(f'restored {n / 1e6:.1f} MB from {a.backup} in {time.time() - t0:.0f} s')
 
 
@@ -561,7 +595,7 @@ def cmd_undo(a):
     for i in range(0, len(raw), rec):
         s = struct.unpack('>Q', raw[i:i+8])[0]
         d.wr(s, raw[i+8:i+rec], track=False)
-    d.f.flush(); os.fsync(d.f.fileno())
+    sync_image(d.f)
     print(f'restored {len(raw) // rec} sectors')
 
 

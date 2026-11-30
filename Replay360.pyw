@@ -9,6 +9,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import import360 as ir
+import wifi360
 
 BACKUP_DIR = ir.data_dir('backups')
 CLIPS_DIR = ir.data_dir('clips')          # drop audio to import here
@@ -50,8 +51,8 @@ class App(tk.Tk):
                 self.iconbitmap(ico)
             except tk.TclError:
                 pass
-        self.geometry('820x560')
-        self.minsize(740, 420)
+        self.geometry('900x580')
+        self.minsize(830, 420)
         try:
             ttk.Style().theme_use('vista')
         except tk.TclError:
@@ -72,6 +73,7 @@ class App(tk.Tk):
         ttk.Button(top, text='Browse…', command=self.browse).pack(side='left')
         ttk.Button(top, text='Rescan drives', command=self.scan).pack(side='left', padx=(6, 0))
         ttk.Button(top, text='Eject card', command=self.eject).pack(side='left', padx=(6, 0))
+        ttk.Button(top, text='Wi-Fi…', command=self.wifi).pack(side='left', padx=(6, 0))
 
         self.buttons = []
         cuts = ttk.Frame(self, padding=(8, 0)); cuts.pack(fill='x')       # row 1: working on cuts
@@ -137,15 +139,20 @@ class App(tk.Tk):
 
     def need_image(self):
         p = self.image.get().strip().strip('"')
+        if wifi360.is_remote(p):
+            return p
         if not p or not os.path.isfile(p):
-            messagebox.showwarning('Replay360', 'Choose the disk image first (HD1_512.hda on the SD card).')
+            messagebox.showwarning('Replay360', 'Choose the disk image first (HD1_512.hda on the SD card), '
+                                   'or connect over Wi-Fi.')
             return None
         return p
 
     # ---- actions ---------------------------------------------------------
     def scan(self):
         hits = find_images()
-        self.combo['values'] = hits
+        self.combo['values'] = hits + ['wifi://' + h for h in wifi360.saved_devices()]
+        if wifi360.is_remote(self.image.get()):
+            self.refresh(); return
         if hits and not os.path.isfile(self.image.get()):
             self.image.set(hits[0])
         if hits:
@@ -181,8 +188,17 @@ class App(tk.Tk):
                                                                   f'{int(m)}:{s:05.2f}', f'{sec:#x}'))
         finally:
             d.f.close()
-        self.status.set(f'{len(cuts)} cuts  ·  {fb / 1e9:.2f} GB free (about {fb / (ir.RATE * 4) / 60:.0f} min of 48K Linear)'
-                        f'  ·  {d.sectors * ir.SEC / 1e9:.2f} GB disk')
+        msg = (f'{len(cuts)} cuts  ·  {fb / 1e9:.2f} GB free (about {fb / (ir.RATE * 4) / 60:.0f} min of 48K Linear)'
+               f'  ·  {d.sectors * ir.SEC / 1e9:.2f} GB disk')
+        if isinstance(d.f, wifi360.RemoteImage):
+            n = d.f.pending_sectors()
+            if n:
+                msg = f'Wi-Fi: CHANGES WAITING ({n} sectors) - power-cycle the 360 to apply  ·  ' + msg
+            elif d.f.last_result:
+                msg = f'Wi-Fi: last transfer {d.f.last_result}  ·  ' + msg
+            else:
+                msg = 'Wi-Fi connected  ·  ' + msg
+        self.status.set(msg)
 
     def get_gain(self):
         try:
@@ -423,9 +439,63 @@ class App(tk.Tk):
             self.refresh()
         self.background('Saving a safety backup, then restoring…', work, done)
 
+    def wifi(self):
+        """connect to a Blaster running the Replay360 Wi-Fi firmware (or manage waiting changes)"""
+        cur = self.image.get().strip()
+        host0 = wifi360.host_of(cur) if wifi360.is_remote(cur) else (next(iter(wifi360.saved_devices()), '') or 'replay360.local')
+        w = tk.Toplevel(self); w.title('Wi-Fi transfer'); w.transient(self); w.resizable(False, False)
+        f = ttk.Frame(w, padding=12); f.pack(fill='both')
+        ttk.Label(f, text='The 360 must be powered ON, with the Replay360 firmware on its ZuluSCSI.\n'
+                          'Changes are sent now and applied the next time the 360 is power-cycled.',
+                  justify='left').grid(row=0, column=0, columnspan=2, sticky='w', pady=(0, 8))
+        host, key = tk.StringVar(value=host0), tk.StringVar(value=wifi360.key_for(host0))
+        ttk.Label(f, text='Address:').grid(row=1, column=0, sticky='e')
+        ttk.Entry(f, textvariable=host, width=30).grid(row=1, column=1, sticky='w', padx=6, pady=2)
+        ttk.Label(f, text='Transfer key:').grid(row=2, column=0, sticky='e')
+        ttk.Entry(f, textvariable=key, width=30, show='•').grid(row=2, column=1, sticky='w', padx=6, pady=2)
+        info = ttk.Label(f, foreground='gray', justify='left'); info.grid(row=3, column=0, columnspan=2, sticky='w', pady=6)
+        b = ttk.Frame(f); b.grid(row=4, column=0, columnspan=2, sticky='e')
+
+        def connect():
+            h = host.get().strip().replace('http://', '').replace('wifi://', '').strip('/')
+            if not h:
+                return
+            wifi360.remember_device(h, key.get().strip())
+            try:
+                img = wifi360.RemoteImage('wifi://' + h)
+            except wifi360.DeviceError as e:
+                info.configure(text=str(e), foreground='red'); return
+            self.image.set('wifi://' + h)
+            self.combo['values'] = list(self.combo['values']) + ['wifi://' + h]
+            self.say(f'OK   connected to {h} over Wi-Fi: {img.name}, firmware {img.info.get("firmware")}')
+            w.destroy(); self.refresh()
+
+        def cancel_pending():
+            h = host.get().strip()
+            if not messagebox.askyesno('Wi-Fi transfer', 'Throw away the changes waiting on the Blaster?\n'
+                                       'Nothing has been written to the 360 disk yet.', parent=w):
+                return
+            try:
+                wifi360.RemoteImage('wifi://' + h).cancel()
+                self.say(f'OK   cancelled the waiting Wi-Fi changes on {h}')
+            except wifi360.DeviceError as e:
+                info.configure(text=str(e), foreground='red'); return
+            w.destroy(); self.refresh()
+
+        ttk.Button(b, text='Close', command=w.destroy).pack(side='right')
+        ttk.Button(b, text='Connect', command=connect).pack(side='right', padx=6)
+        if wifi360.is_remote(cur):
+            ttk.Button(b, text='Cancel waiting changes', command=cancel_pending).pack(side='right')
+        w.bind('<Return>', lambda e: connect())
+        w.grab_set(); self.wait_window(w)
+
     def eject(self):
         """safely remove the drive the image is on (card reader or the ZuluSCSI's own USB)"""
         p = self.image.get().strip().strip('"')
+        if wifi360.is_remote(p):
+            messagebox.showinfo('Replay360', 'Connected over Wi-Fi: nothing to eject.\n\n'
+                                'Power-cycle the 360 to apply any waiting changes.')
+            return
         drive = os.path.splitdrive(p)[0]
         if not drive:
             messagebox.showinfo('Replay360', 'No card selected.'); return
