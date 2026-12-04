@@ -13,7 +13,7 @@ So several imports/renames can be made before power-cycling the 360: each builds
 The pending overlay is saved on the PC (Documents\\Replay360\\wifi) until the device reports
 that it applied (or rejected) the patch. Protocol: docs/wifi-transfer.md.
 """
-import json, os, re, struct, urllib.error, urllib.parse, urllib.request, zlib
+import json, os, re, socket, struct, urllib.error, urllib.parse, urllib.request, zlib
 
 SEC = 512
 META_SECTORS = 0x2000        # superblock, bitmap, directories: always verified at apply time
@@ -56,9 +56,14 @@ def saved_devices():
         return {}
 
 
-def remember_device(host, key):
+def remember_device(host, key=None, ip=None):
     s = saved_devices()
-    s[host] = {'key': key or ''}
+    entry = s.get(host, {})
+    if key is not None:
+        entry['key'] = key or ''
+    if ip:
+        entry['ip'] = ip
+    s[host] = entry
     with open(_settings_path(), 'w') as f:
         json.dump(s, f, indent=1)
 
@@ -79,16 +84,45 @@ class Device:
         self.host = host_of(path)
         self.key = key if key is not None else key_for(self.host)
         self.timeout = timeout
+        self._ip_saved = False
 
     def _req(self, method, path, data=None):
-        req = urllib.request.Request(self.url + path, data=data, method=method)
+        try:
+            return self._req1(self.url, method, path, data)
+        except DeviceError as e:
+            # a .local name can stop resolving for a while (e.g. right after the 360 restarts):
+            # fall back to the address it last had
+            ip = saved_devices().get(self.host, {}).get('ip')
+            if not getattr(e, 'name_failed', False) or not ip:
+                raise
+            port = self.host.rsplit(':', 1)[1] if ':' in self.host else ''
+            self.url = f'http://{ip}' + (f':{port}' if port else '')
+            return self._req1(self.url, method, path, data)
+
+    def _remember_ip(self):
+        if self._ip_saved:
+            return
+        self._ip_saved = True
+        name = self.host.rsplit(':', 1)[0]
+        if re.fullmatch(r'[\d.]+', name):
+            return
+        try:
+            remember_device(self.host, ip=socket.gethostbyname(name))
+        except OSError:
+            pass
+
+    def _req1(self, url, method, path, data=None):
+        req = urllib.request.Request(url + path, data=data, method=method)
         if self.key:
             req.add_header('X-R360-Key', self.key)
         if data is not None:
             req.add_header('Content-Type', 'application/octet-stream')
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                return r.read()
+                body = r.read()
+            if url == self.url:
+                self._remember_ip()
+            return body
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors='replace')
             try:
@@ -97,8 +131,10 @@ class Device:
                 pass
             raise DeviceError(f'{self.host}: HTTP {e.code}: {detail}') from None
         except (urllib.error.URLError, OSError) as e:
-            raise DeviceError(f'cannot reach {self.host} over Wi-Fi ({getattr(e, "reason", e)}). '
-                              'Is the 360 powered on and the Blaster on the network?') from None
+            err = DeviceError(f'cannot reach {self.host} over Wi-Fi ({getattr(e, "reason", e)}). '
+                              'Is the 360 powered on and the Blaster on the network?')
+            err.name_failed = isinstance(getattr(e, 'reason', e), socket.gaierror)
+            raise err from None
 
     def info(self):
         return json.loads(self._req('GET', '/r360/info'))
