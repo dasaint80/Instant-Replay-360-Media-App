@@ -18,6 +18,8 @@ clips can be loaded without recording them in real time on the unit.
 - **Save a cut as WAV** (48K Linear cuts only; AC-2 is Dolby's codec and can't be decoded).
 - **Undo**: every change saves the sectors it overwrites, so it can be reversed exactly (undo the newest first).
 - **Back up** the whole card image in one click.
+- **Wi-Fi transfers** (new in 1.2.0): with the [Replay360 Wi-Fi firmware](#wi-fi-no-cables-at-all) on a
+  ZuluSCSI Blaster, send cuts to the 360 over your network while it's running. They're applied at the next power-cycle.
 
 ## Install
 
@@ -28,7 +30,7 @@ Working folders: `Documents\Replay360\clips`, `backups`, `undo`.
 
 ## Use
 
-You can reach the card in either of two ways:
+You can reach the card in three ways: Wi-Fi (below), USB, or a card reader.
 
 - **Over the ZuluSCSI's USB-C port (no need to pull the card).** Put `EnableUSBMassStorage=1` in the
   `[SCSI]` section of `zuluscsi.ini`. Route a USB-C extension cable from the Blaster to the outside of the
@@ -48,9 +50,43 @@ Then:
 
 **Restore backup…** puts the card back exactly as it was in a backup. It saves a backup of the card as it is now first.
 
+## Wi-Fi: no cables at all
+
+A ZuluSCSI Blaster with the optional **RM2 Wi-Fi module** can take clips over Wi-Fi while the 360 is running.
+That needs the **Replay360 Wi-Fi firmware**: the official ZuluSCSI firmware plus a small transfer server
+([source](https://github.com/dasaint80/ZuluSCSI-firmware/tree/replay360-wifi),
+[download](https://github.com/dasaint80/ZuluSCSI-firmware/releases), GPL v3).
+
+**Install it once** (over USB or a card reader):
+1. Copy `ZuluSCSI_Blaster_Replay360_*.bin` to the root of the SD card.
+2. Add your Wi-Fi to `zuluscsi.ini`. Use a 2.4 GHz network:
+   ```ini
+   [SCSI]
+   WiFiSSID = "your network"
+   WiFiPassword = "your password"
+
+   [WiFiTransfer]
+   Enable = 1
+   Image = HD1_512.hda
+   TransferKey = "a long random string"
+   ```
+3. Power the 360 on. The Blaster updates itself and joins the network as **`replay360.local`**.
+
+**Then, every time:**
+1. With the 360 **on**, click **Wi-Fi…** in Replay360, enter `replay360.local` and the transfer key, and click **Connect**.
+2. Add, rename or level cuts as usual. The status line shows **CHANGES WAITING**.
+3. **Power-cycle the 360.** Leave it off for about 10 seconds, so the Blaster restarts too. The changes are written
+   before the 360 reads its disk, and the status line shows the result.
+
+The 360 keeps its own copy of the disk's file system in memory, which is why changes wait for a power-cycle.
+If you record or edit on the 360 after sending changes, the Blaster refuses them and writes nothing.
+Replay360 tells you, and you send them again. How it works: [docs/wifi-transfer.md](docs/wifi-transfer.md).
+
+To remove the Wi-Fi firmware, copy any official `ZuluSCSI_Blaster_*.bin` to the card and power-cycle.
+
 ## Command line
 
-`import360.py` does everything the app does:
+`import360.py` does everything the app does. Anywhere an image path goes, `wifi://replay360.local` works too:
 
 ```
 python import360.py list    G:\HD1_512.hda

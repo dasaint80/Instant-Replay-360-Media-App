@@ -1,5 +1,15 @@
 # Wi-Fi transfers (design)
 
+Firmware source: [dasaint80/ZuluSCSI-firmware, branch `replay360-wifi`](https://github.com/dasaint80/ZuluSCSI-firmware/tree/replay360-wifi)
+(`src/ZuluSCSI_r360.cpp`). PC side: `wifi360.py`. `tests/mock_blaster.py` follows the same rules for testing
+without hardware.
+
+Tested on a DR-552 (firmware 2.035) with a ZuluSCSI Blaster Rev 2026 and RM2:
+- Listing over Wi-Fi: 1.7 s.
+- Reads: 1.1 MB/s.
+- A clip applied at power-on in 150 ms.
+- A pending change rejected after the 360 deleted a cut.
+
 Goal: send clips to the Instant Replay without touching the SD card or the USB cable, using the
 RM2 Wi-Fi module on the ZuluSCSI Blaster.
 
