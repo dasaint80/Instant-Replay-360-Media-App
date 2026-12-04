@@ -16,6 +16,13 @@ Before you start
   5. UNPLUG THE USB CABLE BEFORE POWERING THE 360 ON - with a computer connected the ZuluSCSI
      starts as a USB drive and the 360 will not see its disk. (Or put the SD card back.)
 
+Wi-Fi (Blaster with RM2 Wi-Fi module + the Replay360 Wi-Fi firmware)
+  Firmware and setup: https://github.com/dasaint80/ZuluSCSI-firmware/releases
+  With the 360 ON: click "Wi-Fi...", enter replay360.local and your transfer key, Connect.
+  Add / rename / level cuts as usual - the status line shows CHANGES WAITING.
+  Then power-cycle the 360 (off ~10 seconds): the changes are written before the 360 reads its disk.
+  If you record or edit on the 360 in between, the changes are refused (nothing written) - send again.
+
 Folders (created in Documents\Replay360)
   clips     put audio you want to add here ("Open clips folder" button)
   backups   full copies of the card image
